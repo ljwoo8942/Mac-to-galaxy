@@ -75,8 +75,18 @@ final class TransferControl: @unchecked Sendable {
 
     func cancel() {
         lock.lock()
-        if !finalizing { cancelled = true }
+        // Latch the request even if the current file is already being finalized.
+        cancelled = true
         lock.unlock()
+    }
+
+    func beginFile() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled else { return false }
+        finalizing = false
+        fraction = nil
+        return true
     }
 
     fileprivate func beginFinalizing() -> Bool {
@@ -153,6 +163,8 @@ final class MTPClient {
             let parent = destination.deletingLastPathComponent()
             let directory = parent.appendingPathComponent(".MacToGalaxy-\(UUID().uuidString)", isDirectory: true)
             let manager = FileManager.default
+            let destinationPath = destination.pathWithNFCFilename
+            guard !manager.fileExists(atPath: destinationPath) else { throw MTPError.destinationExists }
             try manager.createDirectory(at: directory, withIntermediateDirectories: false,
                                         attributes: [.posixPermissions: 0o700])
             defer { try? manager.removeItem(at: directory) }
@@ -167,11 +179,12 @@ final class MTPClient {
             let closeStatus = Darwin.close(fd)
             let closeError = errno
             guard !control.snapshot.cancelled else { throw MTPError.cancelled }
+            guard result != GALAXY_MTP_CANCELLED else { throw MTPError.cancelled }
             guard result == GALAXY_MTP_OK else { throw MTPError(result) }
             guard closeStatus == 0 else { throw POSIXError(POSIXErrorCode(rawValue: closeError) ?? .EIO) }
             guard size >= 0, UInt64(size) == entry.size else { throw MTPError.incompleteCopy }
 
-            if renamex_np(staging.path, destination.pathWithNFCFilename, UInt32(RENAME_EXCL)) != 0 {
+            if renamex_np(staging.path, destinationPath, UInt32(RENAME_EXCL)) != 0 {
                 let renameError = errno
                 if renameError == EEXIST { throw MTPError.destinationExists }
                 throw POSIXError(POSIXErrorCode(rawValue: renameError) ?? .EIO)
@@ -229,7 +242,8 @@ final class MTPClient {
                 return objectID
             } catch {
                 // Some phones stop answering on the original MTP session after a USB cancel.
-                let cancelled = control.snapshot.cancelled
+                let state = control.snapshot
+                let cancelled = state.cancelled && !state.finalizing
                 let target = cancelled ? (try? self.reopenFolder(path, on: device)) : (session, storage.id, parentID)
                 guard let (currentSession, currentStorage, currentParent) = target,
                       self.removeStagedUpload(currentSession, storage: currentStorage, parent: currentParent,

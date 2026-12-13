@@ -17,6 +17,8 @@ final class GalaxyModel: ObservableObject {
     struct Transfer {
         let name: String
         let control: TransferControl
+        var fileNumber = 1
+        var fileCount = 1
     }
 
     @Published private(set) var device: GalaxyDevice?
@@ -25,8 +27,9 @@ final class GalaxyModel: ObservableObject {
     @Published private(set) var folderPath: [GalaxyEntry] = []
     @Published private(set) var loadingFolder = false
     @Published private(set) var transfer: Transfer?
+    @Published private(set) var transferSummary: String?
     @Published private(set) var isUpdating = false
-    @Published var selection: UInt32?
+    @Published var selection: Set<UInt32> = []
     @Published var previewURL: URL?
     @Published var alertMessage: String?
 
@@ -35,7 +38,11 @@ final class GalaxyModel: ObservableObject {
     private var nextConnectionAttempt: ContinuousClock.Instant?
     private var choosingDestination = false
 
-    var selectedEntry: GalaxyEntry? { entries.first { $0.id == selection } }
+    var selectedEntry: GalaxyEntry? {
+        guard selection.count == 1, let id = selection.first else { return nil }
+        return entries.first { $0.id == id }
+    }
+    private var selectedFiles: [GalaxyEntry] { entries.filter { $0.kind == .file && selection.contains($0.id) } }
     var canBrowse: Bool {
         guard case .ready = fileStatus else { return false }
         return !loadingFolder && transfer == nil && !isUpdating
@@ -45,6 +52,7 @@ final class GalaxyModel: ObservableObject {
         return supportsPreview(selectedEntry)
     }
     var canSend: Bool { canBrowse && !choosingDestination && !folderPath.isEmpty && previewURL == nil }
+    var canSave: Bool { canBrowse && !choosingDestination && !selection.isEmpty && selectedFiles.count == selection.count }
     var canUpdate: Bool {
         !isUpdating && !loadingFolder && transfer == nil && !choosingDestination && previewURL == nil
     }
@@ -93,8 +101,40 @@ final class GalaxyModel: ObservableObject {
     }
 
     func saveSelected() {
-        guard let selectedEntry, selectedEntry.kind == .file else { return }
-        save(selectedEntry)
+        guard canSave else { return }
+        let files = selectedFiles
+        if files.count == 1 {
+            save(files[0])
+            return
+        }
+
+        let generation = generation
+        choosingDestination = true
+        let panel = NSOpenPanel()
+        panel.title = "Mac에 저장할 폴더 선택"
+        panel.message = "선택한 파일 \(files.count)개를 이 폴더에 저장합니다."
+        panel.prompt = "저장"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.begin { [weak self] response in
+            Task { @MainActor in
+                guard let self else { return }
+                self.choosingDestination = false
+                guard response == .OK, let folder = panel.url else { return }
+                self.refreshDevices()
+                guard self.generation == generation, self.canBrowse else {
+                    self.alertMessage = "갤럭시 연결이 바뀌었습니다. 파일을 다시 선택해 주세요."
+                    return
+                }
+
+                await self.transferFiles(files, named: \.localFilename) { entry, control in
+                    let destination = folder.appendingPathComponent(entry.localFilename)
+                    try await self.mtp.download(entry, to: destination, generation: generation, control: control)
+                    return nil
+                }
+            }
+        }
     }
 
     func sendFromMac() {
@@ -107,31 +147,58 @@ final class GalaxyModel: ObservableObject {
         panel.message = "대상 폴더 · \(path.map(\.name).joined(separator: " / "))"
         panel.prompt = "보내기"
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.resolvesAliases = false
         panel.begin { [weak self] response in
             Task { @MainActor in
                 guard let self else { return }
                 self.choosingDestination = false
-                guard response == .OK, let url = panel.url else { return }
+                let files = panel.urls
+                guard response == .OK, !files.isEmpty else { return }
                 self.refreshDevices()
                 guard self.generation == generation, self.folderPath == path, self.canSend else {
                     self.alertMessage = "갤럭시 연결이나 대상 폴더가 바뀌었습니다. 폴더를 다시 열고 보내세요."
                     return
                 }
 
-                let control = TransferControl()
-                self.transfer = Transfer(name: url.lastPathComponent.precomposedStringWithCanonicalMapping, control: control)
-                defer { self.transfer = nil }
-                do {
-                    let id = try await self.mtp.upload(url, to: path, on: device, generation: generation, control: control)
-                    if self.generation == generation { self.load(path, selecting: id) }
-                } catch MTPError.cancelled {
-                    if self.generation == generation { self.load(path) }
-                } catch {
-                    self.alertMessage = error.localizedDescription
+                await self.transferFiles(files, named: { $0.lastPathComponent.precomposedStringWithCanonicalMapping },
+                                         reloading: path) { url, control in
+                    try await self.mtp.upload(url, to: path, on: device, generation: generation, control: control)
                 }
             }
+        }
+    }
+
+    private func transferFiles<File>(_ files: [File], named name: (File) -> String, reloading path: [GalaxyEntry]? = nil,
+                                     copy: (File, TransferControl) async throws -> UInt32?) async {
+        let generation = generation
+        let control = TransferControl()
+        let names = files.map(name)
+        var completed = 0
+        var lastUploadedID: UInt32?
+        transferSummary = nil
+        defer {
+            if let path, self.generation == generation { load(path, selecting: lastUploadedID) }
+            transfer = nil
+            if files.count > 1 {
+                transferSummary = completed == files.count
+                    ? "파일 \(completed)개 전송 완료"
+                    : "전송 중단 · \(files.count)개 중 \(completed)개 완료"
+            }
+        }
+
+        do {
+            for (index, file) in files.enumerated() {
+                guard self.generation == generation else { throw MTPError.notConnected }
+                guard control.beginFile() else { throw MTPError.cancelled }
+                transfer = Transfer(name: names[index], control: control, fileNumber: index + 1, fileCount: files.count)
+                lastUploadedID = try await copy(file, control)
+                completed += 1
+            }
+        } catch MTPError.cancelled {
+        } catch {
+            alertMessage = files.count == 1 ? error.localizedDescription :
+                "‘\(names[completed])’ 파일에서 전송을 중단했습니다. (\(files.count)개 중 \(completed)개 완료)\n\(error.localizedDescription)"
         }
     }
 
@@ -212,8 +279,9 @@ final class GalaxyModel: ObservableObject {
         generation = UUID()
         mtp.reset(to: generation)
         entries = []
-        selection = nil
+        selection = []
         folderPath = []
+        transferSummary = nil
         loadingFolder = false
         nextConnectionAttempt = nil
     }
@@ -238,6 +306,7 @@ final class GalaxyModel: ObservableObject {
     }
 
     private func load(_ path: [GalaxyEntry], selecting id: UInt32? = nil) {
+        if path != folderPath { transferSummary = nil }
         loadingFolder = true
         let generation = generation
         Task {
@@ -250,7 +319,11 @@ final class GalaxyModel: ObservableObject {
                     contents = try await mtp.storages(generation: generation)
                 }
                 guard self.generation == generation else { return }
-                selection = id.flatMap { id in contents.contains { $0.id == id } ? id : nil }
+                if let id, contents.contains(where: { $0.id == id }) {
+                    selection = [id]
+                } else {
+                    selection = []
+                }
                 folderPath = path
                 entries = contents
                 loadingFolder = false
@@ -305,6 +378,7 @@ final class GalaxyModel: ObservableObject {
     private func startTransfer(_ entry: GalaxyEntry, to url: URL, isPreview: Bool) {
         let control = TransferControl()
         let generation = generation
+        transferSummary = nil
         transfer = Transfer(name: entry.name, control: control)
         Task {
             defer {

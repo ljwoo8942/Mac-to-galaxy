@@ -108,6 +108,13 @@ struct ContentView: View {
             if let transfer = model.transfer {
                 Divider()
                 transferBar(transfer)
+            } else if let summary = model.transferSummary {
+                Divider()
+                Text(summary)
+                    .font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
             }
         }
     }
@@ -121,12 +128,13 @@ struct ContentView: View {
             Button("미리보기", action: model.previewSelected)
                 .disabled(!model.canBrowse || !model.canPreview)
                 .help("선택한 파일 미리보기 · 스페이스바")
-            Button("Mac에 저장", action: model.saveSelected)
-                .disabled(!model.canBrowse || model.selectedEntry?.kind != .file)
+            Button(model.selection.count > 1 ? "Mac에 저장 (\(model.selection.count))" : "Mac에 저장",
+                   action: model.saveSelected)
+                .disabled(!model.canSave)
         }
         Button("Mac에서 보내기", action: model.sendFromMac)
             .disabled(!model.canSend)
-            .help("Mac의 파일을 현재 갤럭시 폴더에 복사합니다.")
+            .help("Mac에서 선택한 파일을 현재 갤럭시 폴더에 복사합니다.")
         Button(action: model.refreshFiles) {
             Image(systemName: "arrow.clockwise")
         }
@@ -187,7 +195,8 @@ struct ContentView: View {
         .contextMenu(forSelectionType: GalaxyEntry.ID.self) { _ in
             EmptyView()
         } primaryAction: { ids in
-            guard let id = ids.first, let entry = model.entries.first(where: { $0.id == id }) else { return }
+            guard ids.count == 1, let id = ids.first,
+                  let entry = model.entries.first(where: { $0.id == id }) else { return }
             model.activate(entry)
         }
         .onKeyPress(.space, phases: .down) { press in
@@ -198,6 +207,10 @@ struct ContentView: View {
             return .handled
         }
         .onKeyPress(.return) {
+            if model.selection.count > 1, model.canSave {
+                model.saveSelected()
+                return .handled
+            }
             guard let entry = model.selectedEntry, model.canBrowse else { return .ignored }
             model.activate(entry)
             return .handled
@@ -207,13 +220,16 @@ struct ContentView: View {
     private func transferBar(_ transfer: GalaxyModel.Transfer) -> some View {
         TimelineView(.periodic(from: .now, by: 0.2)) { _ in
             let snapshot = transfer.control.snapshot
+            let status = snapshot.cancelled ? "전송 취소 중" : snapshot.finalizing ? "전송 마무리 중" : transfer.name
+            let progress = transfer.fileCount == 1 ? snapshot.fraction :
+                (Double(transfer.fileNumber - 1) + (snapshot.fraction ?? 0)) / Double(transfer.fileCount)
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(snapshot.cancelled ? "전송 취소 중" : snapshot.finalizing ? "전송 마무리 중" : transfer.name)
+                    Text(transfer.fileCount > 1 ? "\(transfer.fileNumber)/\(transfer.fileCount) · \(status)" : status)
                         .font(.caption)
                         .lineLimit(1)
-                    if let fraction = snapshot.fraction {
-                        ProgressView(value: fraction)
+                    if let progress {
+                        ProgressView(value: progress)
                     } else {
                         ProgressView()
                             .progressViewStyle(.linear)
@@ -221,7 +237,7 @@ struct ContentView: View {
                 }
                 Spacer()
                 Button("취소", action: model.cancelTransfer)
-                    .disabled(snapshot.cancelled || snapshot.finalizing)
+                    .disabled(snapshot.cancelled || (snapshot.finalizing && transfer.fileNumber == transfer.fileCount))
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 12)
