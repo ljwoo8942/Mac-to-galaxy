@@ -1,8 +1,10 @@
 #include "MTPBridge.h"
+#include <errno.h>
 #include <libmtp.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 struct GalaxyMTPSession {
     LIBMTP_mtpdevice_t *device;
@@ -92,12 +94,47 @@ GalaxyMTPResult galaxy_mtp_list(GalaxyMTPSession *session, uint32_t storage_id, 
     return result;
 }
 
+struct DownloadTarget {
+    int fd;
+    GalaxyMTPProgress progress;
+    const void *context;
+    bool discard;
+};
+
+static int download_progress(uint64_t completed, uint64_t total, const void *context) {
+    struct DownloadTarget *target = (struct DownloadTarget *)context;
+    if (!target->discard && target->progress && target->progress(completed, total, target->context))
+        target->discard = true;
+    // Finish the read transaction so cancellation leaves the Galaxy session usable.
+    return 0;
+}
+
+static uint16_t write_download(void *params, void *context, uint32_t length,
+                               unsigned char *bytes, uint32_t *written) {
+    (void)params;
+    struct DownloadTarget *target = context;
+    if (target->discard) {
+        *written = length;
+        return LIBMTP_HANDLER_RETURN_OK;
+    }
+
+    *written = 0;
+    while (*written < length) {
+        ssize_t count = write(target->fd, bytes + *written, length - *written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return LIBMTP_HANDLER_RETURN_ERROR;
+        *written += (uint32_t)count;
+    }
+    return LIBMTP_HANDLER_RETURN_OK;
+}
+
 GalaxyMTPResult galaxy_mtp_download(GalaxyMTPSession *session, uint32_t object_id, int fd,
                                    GalaxyMTPProgress progress, const void *context) {
     LIBMTP_mtpdevice_t *device = session->device;
+    struct DownloadTarget target = {.fd = fd, .progress = progress, .context = context};
     LIBMTP_Clear_Errorstack(device);
-    if (LIBMTP_Get_File_To_File_Descriptor(device, object_id, fd, progress, context) == 0)
-        return GALAXY_MTP_OK;
+    if (LIBMTP_Get_File_To_Handler(device, object_id, write_download, &target, download_progress, &target) == 0)
+        return target.discard ? GALAXY_MTP_CANCELLED : GALAXY_MTP_OK;
 
     for (LIBMTP_error_t *error = LIBMTP_Get_Errorstack(device); error; error = error->next) {
         if (error->errornumber == LIBMTP_ERROR_CANCELLED)
