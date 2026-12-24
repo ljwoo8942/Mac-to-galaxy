@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 struct ContentView: View {
     @ObservedObject var model: GalaxyModel
+    @StateObject private var mirroring = USBMirroring()
     private let accent = Color(red: 0.09, green: 0.53, blue: 0.47)
 
     var body: some View {
@@ -17,6 +18,11 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .tint(accent)
+        .onChange(of: model.device) { _, _ in mirroring.stop() }
+        .onDisappear { mirroring.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            mirroring.stop()
+        }
         .quickLookPreview($model.previewURL)
         .onChange(of: model.previewURL) { old, new in
             if let old, old != new { model.removePreview(old) }
@@ -50,11 +56,15 @@ struct ContentView: View {
 
                 Divider()
 
+                mirroringControl
+
+                Divider()
+
                 VStack(alignment: .leading, spacing: 10) {
                     Button(action: model.updateApp) {
                         Label("앱 업데이트", systemImage: "arrow.down.circle")
                     }
-                    .disabled(!model.canUpdate)
+                    .disabled(!model.canUpdate || mirroring.isActive)
                     .help("GitHub의 최신 버전을 확인하고 설치합니다.")
                     if model.isUpdating {
                         ProgressView("업데이트 준비 중…")
@@ -71,6 +81,48 @@ struct ContentView: View {
     private var deviceStatus: String {
         if case .multipleDevices = model.fileStatus { return "여러 기기 연결됨" }
         return model.device == nil ? "USB 연결 대기" : "USB 연결됨"
+    }
+
+    private var mirroringControl: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Button {
+                if mirroring.isActive {
+                    mirroring.stop()
+                } else if let device = model.device {
+                    mirroring.start(serial: SystemUSB.serialNumber(for: device))
+                }
+            } label: {
+                Label(mirroring.isActive ? "미러링 중지" : "유선 미러링",
+                      systemImage: mirroring.isActive ? "stop.fill" : "rectangle.on.rectangle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(mirroring.state == .stopping || (!mirroring.isActive && (model.device == nil || model.isUpdating)))
+            .help(mirroring.isActive ? "갤럭시 화면 표시와 입력 전송을 중지합니다." :
+                  "별도 창에서 Mac의 마우스와 키보드로 갤럭시를 조작합니다. 소리는 갤럭시에서 재생됩니다.")
+
+            Group {
+                switch mirroring.state {
+                case .idle:
+                    Text("마우스와 키보드로 갤럭시를 조작합니다. USB 디버깅이 필요합니다.")
+                case .checking:
+                    Text("USB 연결 확인 중…")
+                case .authorizing:
+                    Text("갤럭시에서 이 Mac의 USB 디버깅을 허용하세요.")
+                case .running:
+                    Text("클릭으로 탭하고 드래그로 넘기세요.\n우클릭은 뒤로 가기입니다.\n키보드 설정은 왼쪽 ⌥ + K를 누르세요.")
+                case .stopping:
+                    Text("미러링 종료 중…")
+                case let .failed(message):
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.primary)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var browser: some View {

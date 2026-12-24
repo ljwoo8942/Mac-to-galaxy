@@ -3,6 +3,13 @@ import GalaxyCore
 import IOKit
 
 struct SystemUSB {
+    static func serialNumber(for device: GalaxyDevice) -> String? {
+        let entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(device.registryID))
+        guard entry != 0 else { return nil }
+        defer { IOObjectRelease(entry) }
+        return property(entry, "USB Serial Number") as? String
+    }
+
     static func devices() -> [GalaxyDevice] {
         var interfaces: [UInt64: Set<UInt64>] = [:]
         var massStorageDevices: Set<UInt64> = []
