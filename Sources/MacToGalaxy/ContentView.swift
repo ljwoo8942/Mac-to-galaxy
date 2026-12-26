@@ -6,7 +6,8 @@ import SwiftUI
 @MainActor
 struct ContentView: View {
     @ObservedObject var model: GalaxyModel
-    @StateObject private var mirroring = USBMirroring()
+    @StateObject private var mirroring = ScreenMirroring()
+    @ViewState private var showWireless = false
     private let accent = Color(red: 0.09, green: 0.53, blue: 0.47)
 
     var body: some View {
@@ -18,7 +19,10 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .tint(accent)
-        .onChange(of: model.device) { _, _ in mirroring.stop() }
+        .onChange(of: model.device) { _, _ in mirroring.usbChanged() }
+        .sheet(isPresented: $showWireless) {
+            WirelessSetup(mirroring: mirroring)
+        }
         .onDisappear { mirroring.stop() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             mirroring.stop()
@@ -85,32 +89,43 @@ struct ContentView: View {
 
     private var mirroringControl: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Button {
-                if mirroring.isActive {
-                    mirroring.stop()
-                } else if let device = model.device {
-                    mirroring.start(serial: SystemUSB.serialNumber(for: device))
+            if mirroring.isActive {
+                Button(action: mirroring.stop) {
+                    Label("미러링 중지", systemImage: "stop.fill")
+                        .frame(maxWidth: .infinity)
                 }
-            } label: {
-                Label(mirroring.isActive ? "미러링 중지" : "유선 미러링",
-                      systemImage: mirroring.isActive ? "stop.fill" : "rectangle.on.rectangle")
-                    .frame(maxWidth: .infinity)
+                .disabled(mirroring.state == .stopping)
+                .help("갤럭시 화면 표시와 입력 전송을 중지합니다.")
+            } else {
+                Button {
+                    if let device = model.device {
+                        mirroring.start(serial: SystemUSB.serialNumber(for: device))
+                    }
+                } label: {
+                    Label("유선 미러링", systemImage: "rectangle.on.rectangle")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(model.device == nil || model.isUpdating)
+                .help("USB로 연결한 갤럭시를 조작합니다.")
+
+                Button { showWireless = true } label: {
+                    Label("무선 미러링", systemImage: "wifi")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(model.isUpdating)
+                .help("같은 Wi-Fi에 있는 갤럭시를 케이블 없이 조작합니다.")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(mirroring.state == .stopping || (!mirroring.isActive && (model.device == nil || model.isUpdating)))
-            .help(mirroring.isActive ? "갤럭시 화면 표시와 입력 전송을 중지합니다." :
-                  "별도 창에서 Mac의 마우스와 키보드로 갤럭시를 조작합니다. 소리는 갤럭시에서 재생됩니다.")
 
             Group {
                 switch mirroring.state {
                 case .idle:
-                    Text("마우스와 키보드로 갤럭시를 조작합니다. USB 디버깅이 필요합니다.")
+                    Text("갤럭시 개발자 옵션에서 연결 방식에 맞는 디버깅을 켜세요.")
                 case .checking:
-                    Text("USB 연결 확인 중…")
+                    Text(mirroring.isWireless ? "무선 연결 확인 중…" : "USB 연결 확인 중…")
                 case .authorizing:
                     Text("갤럭시에서 이 Mac의 USB 디버깅을 허용하세요.")
                 case .running:
+                    statusText(mirroring.isWireless ? "무선 미러링 중" : "유선 미러링 중", active: true)
                     Text("클릭으로 탭하고 드래그로 넘기세요.\n우클릭은 뒤로 가기입니다.\n키보드 설정은 왼쪽 ⌥ + K를 누르세요.")
                 case .stopping:
                     Text("미러링 종료 중…")
@@ -123,6 +138,8 @@ struct ContentView: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
     }
 
     private var browser: some View {
@@ -199,7 +216,7 @@ struct ContentView: View {
     private var fileContents: some View {
         switch model.fileStatus {
         case .disconnected:
-            emptyState("갤럭시 연결", icon: "cable.connector", text: "USB 케이블을 연결한 뒤 갤럭시에서 ‘파일 전송’을 선택하세요.")
+            emptyState("USB 파일 전송", icon: "cable.connector", text: "파일을 보려면 USB 케이블을 연결한 뒤 갤럭시에서 ‘파일 전송’을 선택하세요.")
         case .multipleDevices:
             emptyState("여러 기기가 연결됨", icon: "iphone", text: "파일을 탐색할 갤럭시 한 대만 연결하세요.")
         case .opening:

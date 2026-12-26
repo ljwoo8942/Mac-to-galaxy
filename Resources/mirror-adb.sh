@@ -2,7 +2,7 @@
 set -eu
 
 # scrcpy 5.2 also handles dropped files and APKs when input is enabled.
-# Only its bundled server needs a file transfer during USB mirroring.
+# Only its bundled server needs a file transfer during mirroring.
 case "$1" in
     start-server|devices) ;;
     -s)
