@@ -22,5 +22,12 @@
     <string>14.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>같은 Wi-Fi에 있는 갤럭시를 찾아 화면을 미러링하고 조작합니다.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_adb-tls-pairing._tcp</string>
+        <string>_adb-tls-connect._tcp</string>
+    </array>
 </dict>
 </plist>
